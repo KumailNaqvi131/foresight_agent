@@ -1,0 +1,154 @@
+# Default configuration for the resource-aware research agent.
+# Copy to ./agent.toml (or pass --config) and edit to override.
+
+[system]
+# Memory budget the scheduler may use for models, in GB. 0 = detect from available RAM.
+# Set to e.g. 8 to emulate the 8 GB target machine on a larger computer.
+memory_budget_gb = 0
+# RAM kept free for the OS, the app, MCP tools and the vector DB.
+reserve_gb = 1.5
+# Max models resident at once (1 on an 8 GB machine; raise on bigger machines).
+max_resident_models = 2
+# Allow offloading layers to the GPU when one is detected.
+use_gpu = true
+# Where model files live and where indexes / results / reports are written.
+models_dir = "models"
+data_dir = ".agent_data"
+# If a model file or runtime is missing, use the offline stub backend instead of failing.
+fallback_to_stub = true
+# "lru": keep released models until memory pressure / max_resident forces eviction.
+# "eager": unload a model as soon as it is released (minimum peak memory).
+eviction_policy = "lru"
+# Cache model outputs on disk so repeated stages don't need the model reloaded.
+result_cache = true
+
+[scheduler]
+# Context sizes the scheduler may pick from, largest that fits wins.
+context_sizes = [2048, 4096, 8192]
+# Weights for: score = suitability - w_mem*memory - w_load*load_cost - w_lat*latency
+w_memory = 0.05
+w_load = 0.10
+w_latency = 0.05
+
+[retrieval]
+chunk_size = 900
+chunk_overlap = 150
+top_k = 6
+
+[tools]
+# Research server (web search, fetch, arXiv).
+allow_network = true
+# Compute server: run model-written Python in a subprocess. Off by default.
+allow_code_execution = false
+allow_plotting = true
+
+[verification]
+# If more than this fraction of claims is unsupported/contradictory, the critic requests
+# more evidence and the answer is re-synthesized (up to refine_rounds times).
+refine_if_unsupported_over = 0.4
+refine_rounds = 1
+
+# External MCP servers to attach (stdio). Their tools become available to the agent.
+# [mcp_servers.fs]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/papers"]
+
+[runtime.llamacpp]
+server_binary = "llama-server"
+host = "127.0.0.1"
+port_base = 8600
+startup_timeout_s = 180
+extra_args = []
+
+[runtime.vllm]
+# Either attach to a running OpenAI-compatible vLLM server (base_url) or let the
+# agent spawn `vllm serve` per model (spawn = true).
+base_url = "http://127.0.0.1:8000/v1"
+spawn = false
+binary = "vllm"
+port_base = 8700
+gpu_memory_utilization = 0.85
+startup_timeout_s = 600
+
+[runtime.openai]
+# Any OpenAI-compatible endpoint (Ollama, LM Studio, llama-server you run yourself).
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "none"
+
+# ---------------------------------------------------------------------------
+# The seven specialized models. `suitability` maps task types to 0..1 scores used
+# by the scheduler. size_gb is the weights footprint; kv_mb_per_1k is the KV-cache
+# cost per 1024 tokens of context (used for context-size selection).
+# Download with: python scripts/download_models.py
+# ---------------------------------------------------------------------------
+
+[models.planner]
+role = "planner"
+backend = "llamacpp"
+file = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+hf_repo = "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
+size_gb = 1.1
+kv_mb_per_1k = 28
+n_layers = 28
+suitability = { plan = 1.0, route = 1.0, summarize = 0.5, reason = 0.3 }
+
+[models.researcher]
+role = "researcher"
+backend = "llamacpp"
+file = "qwen2.5-3b-instruct-q4_k_m.gguf"
+hf_repo = "Qwen/Qwen2.5-3B-Instruct-GGUF"
+size_gb = 2.1
+kv_mb_per_1k = 36
+n_layers = 36
+suitability = { reason = 1.0, summarize = 0.9, synthesize = 1.0, plan = 0.6, verify = 0.5, code = 0.4 }
+
+[models.coder]
+role = "coder"
+backend = "llamacpp"
+file = "qwen2.5-coder-3b-instruct-q4_k_m.gguf"
+hf_repo = "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF"
+size_gb = 2.1
+kv_mb_per_1k = 36
+n_layers = 36
+suitability = { code = 1.0, compute = 0.9, reason = 0.5 }
+
+[models.vision]
+role = "vlm"
+backend = "llamacpp"
+file = "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
+mmproj = "mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf"
+hf_repo = "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF"
+size_gb = 2.8
+kv_mb_per_1k = 36
+n_layers = 36
+suitability = { vision = 1.0, ocr = 0.8 }
+
+[models.vit]
+role = "vision_encoder"
+# "hf_clip" uses transformers+torch (optional); falls back to stub features.
+backend = "hf_clip"
+file = "openai/clip-vit-base-patch32"
+size_gb = 0.6
+kv_mb_per_1k = 0
+suitability = { image_embed = 1.0 }
+
+[models.embedder]
+role = "embedding"
+backend = "llamacpp"
+file = "bge-small-en-v1.5-q8_0.gguf"
+hf_repo = "CompendiumLabs/bge-small-en-v1.5-gguf"
+size_gb = 0.05
+kv_mb_per_1k = 2
+n_layers = 12
+embedding = true
+suitability = { embed = 1.0 }
+
+[models.critic]
+role = "critic"
+backend = "llamacpp"
+file = "Phi-3.5-mini-instruct-Q4_K_M.gguf"
+hf_repo = "bartowski/Phi-3.5-mini-instruct-GGUF"
+size_gb = 2.4
+kv_mb_per_1k = 384
+n_layers = 32
+suitability = { verify = 1.0, reason = 0.6 }

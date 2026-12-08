@@ -1,0 +1,17 @@
+name: foresight
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - psutil
+  - numpy
+  - httpx
+  - pypdf
+  - python-docx
+  - pillow
+  - matplotlib
+  - pytest
+  - pip:
+      - mcp
+      - -e .

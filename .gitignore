@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.egg-info/
+.agent_data/
+models/
+*.gguf
+*.part
+*.safetensors
+.pytest_cache/
