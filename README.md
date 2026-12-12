@@ -83,10 +83,53 @@ Ollama or LM Studio.
 | `tools` | List MCP tools by server |
 | `index <paths>` / `search "<q>"` | Use the knowledge base directly |
 | `bench [--backends llamacpp,vllm]` | Load time, latency, tokens/s, RSS per model, and model-switching cost for each policy and residency limit |
+| `experiment -a <folder> [--policies ...] [--resident 1,2,3]` | Run the same research task under each scheduling policy and residency limit → `results.csv` + `summary.md` |
 | `mcp-serve [--root DIR]` | Expose all tools as a real MCP server (stdio) |
 
 Common flags: `--budget 8` (emulate an 8 GB machine), `--max-resident N`,
-`--policy lru|eager`, `--no-gpu`, `--offline`, `--backend stub`, `--config agent.toml`.
+`--policy lru|eager|plan`, `--no-gpu`, `--offline`, `--backend stub`, `--config agent.toml`.
+
+## Plan-aware scheduling (the Foresight idea)
+
+Ordinary model caches only look at the past. LRU evicts whichever model was used least recently.
+But a research agent **knows its future**: the planner has already decided the steps
+(ingest → retrieve → images → synthesize → verify), and each step maps to known models.
+
+With `--policy plan`, the orchestrator turns the plan into the expected sequence of models
+(e.g. `embedder → vit → vision → researcher → critic → embedder → critic`) and passes it to the
+Model Manager ([manager.py](foresight/manager.py), `set_future`). The manager then:
+
+1. **Evicts the model needed furthest in the future** under pressure (Belady's optimal MIN policy)
+   instead of the least recently used one.
+2. **Frees models the plan will never use again** as soon as it switches to a new model.
+3. **Falls back to LRU** if the run leaves the predicted plan (e.g. an extra refinement round).
+
+First result on the sample corpus (stub backend, 8 GB budget, rule-based plan):
+
+| max resident | policy | model loads | peak model memory (GB) |
+|---|---|---|---|
+| 2 | eager | 30 | 3.75 |
+| 2 | lru | 6 | 6.66 |
+| 2 | **plan** | **5** | **3.82** |
+| 3 | lru | 6 | 10.01 |
+| 3 | **plan** | **5** | **3.82** |
+
+Plan-aware scheduling loads fewer models than LRU (-17%) while keeping peak memory almost as low
+as eager unloading. With one model resident, there is no choice to make, so all non-eager policies match.
+These numbers count loads and estimated memory. Run the experiment with real models to measure time.
+
+### Running the experiment
+
+```bash
+foresight experiment -a examples/sample_project --budget 8 --resident 1,2,3 --repeats 3
+```
+
+- Each run uses a fresh data folder with no result cache, so every configuration pays the full cost.
+- Output goes to `.agent_data/experiments/<time>/`: `results.csv` (one row per run),
+  `results.jsonl` and `summary.md` (mean ± sd per policy, change vs. LRU).
+- Use `--no-planner-model` to give every run the same rule-based plan, and `--backend stub` for a quick dry run.
+- For many tasks, pass `--questions tasks.jsonl` with lines like
+  `{"id": "q1", "question": "...", "attachments": ["papers/"]}`.
 
 ## Where each part of the design lives
 
@@ -97,7 +140,7 @@ Common flags: `--budget 8` (emulate an 8 GB machine), `--max-resident N`,
 | 10 Seven models | [default_config.toml](foresight/default_config.toml) |
 | 12 Multimodal pipeline | `Orchestrator._do_analyze_images` (ViT index, then VLM interpretation) |
 | 13 MCP servers | [mcp/servers.py](foresight/mcp/servers.py) (research, filesystem, document, knowledge, vision, compute), [mcp/bridge.py](foresight/mcp/bridge.py) (real MCP server and client) |
-| 14/15/17 Model Manager, dynamic loading, LRU | [manager.py](foresight/manager.py) |
+| 14/15/17 Model Manager, dynamic loading, LRU + plan-aware eviction | [manager.py](foresight/manager.py) |
 | 16/18 Memory-aware scheduling, context sizing, offloading | [scheduler.py](foresight/scheduler.py) |
 | 19–21 Runtime layer (llama.cpp, vLLM, OpenAI-compatible) | [runtime/](foresight/runtime) |
 | 22 Hardware-aware runtime, resource monitor | [hardware.py](foresight/hardware.py) |
@@ -127,8 +170,9 @@ Common flags: `--budget 8` (emulate an 8 GB machine), `--max-resident N`,
 pytest -q
 ```
 
-The 25 tests cover:
-- LRU, memory-pressure and eager eviction, pinning, infeasible loads
+The 31 tests cover:
+- LRU, memory-pressure, eager and plan-aware eviction, pinning, infeasible loads
+- the experiment runner
 - context selection and GPU offload
 - ingestion of PDF, DOCX, PPTX, XLSX, HTML, JSON and CSV
 - the vector store, the tool registry and the file sandbox
@@ -143,3 +187,11 @@ The 25 tests cover:
 - OCR uses `pytesseract` if it is installed. Otherwise it asks the VLM to transcribe the text.
 - Stub-backend answers come from extracting sentences and matching keywords. Use them to test the pipeline or as a baseline in experiments, not for actual research conclusions.
 - The memory figures for each model are estimates (weights × 1.1 + KV cache). For real runtime processes, `bench` and the reports also show the measured RSS.
+
+## License
+
+The code is released under the [MIT License](LICENSE).
+
+Model weights are **not** included in this repository. Each model downloaded by
+`scripts/download_models.py` comes with its own license (see its Hugging Face model card),
+and you must follow those terms when you use it.

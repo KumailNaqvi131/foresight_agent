@@ -12,6 +12,7 @@ dependencies:
   - pillow
   - matplotlib
   - pytest
+  - reportlab
   - pip:
       - mcp
       - -e .

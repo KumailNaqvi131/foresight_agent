@@ -4,9 +4,18 @@
     result = model.chat(messages)
     manager.release("researcher")
 
-acquire(): already loaded? -> use it. Otherwise check memory, evict least-recently-used
-unpinned models until the new one fits (or fail: feasibility before performance),
-pick context size + GPU offload, load, and record timings.
+acquire(): already loaded? -> use it. Otherwise check memory, evict unpinned models
+until the new one fits (or fail: feasibility before performance), pick context size +
+GPU offload, load, and record timings.
+
+Eviction policies:
+  lru    keep released models; under pressure evict the least recently used one.
+  eager  unload a model as soon as it is released (lowest memory, most reloads).
+  plan   plan-aware (Foresight). The orchestrator passes the sequence of models the
+         research plan will need (set_future). Under pressure the manager evicts the model
+         whose next use is furthest in the future (Belady's MIN), and when it switches to
+         a new model it drops resident models the plan will not use again. If the run
+         leaves the predicted plan, it falls back to LRU.
 """
 from __future__ import annotations
 
@@ -88,7 +97,11 @@ class ModelManager:
         self.scheduler = Scheduler(cfg, self.hw, self.specs)
         self.force_backend = force_backend
         self.max_resident = int(cfg.system.get("max_resident_models", 1))
-        self.policy = cfg.system.get("eviction_policy", "lru")  # "lru" | "eager"
+        self.policy = cfg.system.get("eviction_policy", "lru")  # "lru" | "eager" | "plan"
+        if self.policy not in ("lru", "eager", "plan"):
+            raise ValueError(f"unknown eviction_policy '{self.policy}' (use lru, eager or plan)")
+        self._future: list[str] | None = None  # predicted model sequence (plan policy)
+        self.peak_resident_gb = 0.0  # highest estimated RAM+VRAM of co-resident models
         self.fallback = bool(cfg.system.get("fallback_to_stub", True))
         self.result_cache_enabled = bool(cfg.system.get("result_cache", True))
         self.loaded: "OrderedDict[str, Slot]" = OrderedDict()  # LRU order: first = oldest
@@ -161,6 +174,48 @@ class ModelManager:
     def _evictable(self) -> list[str]:
         return [n for n, s in self.loaded.items() if s.pins == 0]
 
+    # --- plan-aware scheduling -----------------------------------------------------
+    def set_future(self, models: list[str]):
+        """Tell the manager which models the plan will use, in order (plan policy)."""
+        with self._lock:
+            seq: list[str] = []
+            for m in models:
+                if m in self.specs and (not seq or seq[-1] != m):
+                    seq.append(m)
+            self._future = seq
+            self.metrics.record("plan_models", sequence=list(seq))
+            if self.policy == "plan":
+                self._drop_not_needed(keep=None)
+
+    def clear_future(self):
+        with self._lock:
+            self._future = None
+
+    def next_use(self, name: str) -> float:
+        """Distance (in model switches) to the next predicted use; inf if never/unknown."""
+        if self._future and name in self._future:
+            return float(self._future.index(name))
+        return float("inf")
+
+    def _advance_future(self, name: str) -> bool:
+        """Consume the prediction for this acquire. True if it was on the predicted path."""
+        if self._future is None or name not in self._future:
+            return False
+        del self._future[:self._future.index(name) + 1]
+        return True
+
+    def _drop_not_needed(self, keep: str | None):
+        for n in self._evictable():
+            if n != keep and n not in self._future:
+                self.evict(n, reason="not_needed")
+
+    def _choose_victim(self, victims: list[str]) -> str:
+        if self.policy == "plan" and self._future is not None:
+            # Belady: furthest next use first; ties (e.g. never used again) -> least recent.
+            order = {n: i for i, n in enumerate(self.loaded)}
+            return max(victims, key=lambda n: (self.next_use(n), -order[n]))
+        return victims[0]  # LRU: the OrderedDict keeps the least recently used first
+
     def evict(self, name: str, reason: str = "pressure"):
         with self._lock:
             slot = self.loaded.pop(name, None)
@@ -188,16 +243,21 @@ class ModelManager:
                         f"{free:.2f} GB free and no unpinned model left to evict")
                 raise MemoryError(f"cannot load '{spec.name}': max_resident_models="
                                   f"{self.max_resident} reached and all are in use")
-            self.evict(victims[0], reason="lru" if p is not None else "memory")
+            reason = "memory" if p is None else ("plan" if self.policy == "plan" else "lru")
+            self.evict(self._choose_victim(victims), reason=reason)
 
     # --- acquire / release ---------------------------------------------------------
     def acquire(self, name: str, needed_tokens: int = 2048) -> ManagedModel:
         with self._lock:
             if name not in self.specs:
                 raise KeyError(f"unknown model '{name}' (have: {', '.join(self.specs)})")
-            if self._last_active and self._last_active != name:
+            switched = self._last_active != name
+            if self._last_active and switched:
                 self.metrics.record("model_switch", src=self._last_active, dst=name)
             self._last_active = name
+            # Repeated calls to the same model (e.g. one embed per claim) are one plan step.
+            if switched and self._advance_future(name) and self.policy == "plan":
+                self._drop_not_needed(keep=name)
 
             slot = self.loaded.get(name)
             if slot is None:
@@ -215,6 +275,8 @@ class ModelManager:
                 slot = Slot(model=model, placement=placement,
                             simulated=(backend_name == "stub"), measured_rss_gb=rss)
                 self.loaded[name] = slot
+                self.peak_resident_gb = max(self.peak_resident_gb,
+                                            self.resident_ram_gb() + self.resident_vram_gb())
             self.loaded.move_to_end(name)
             slot.pins += 1
             slot.last_used = time.time()

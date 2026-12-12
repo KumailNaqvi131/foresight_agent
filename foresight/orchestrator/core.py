@@ -82,15 +82,47 @@ class Orchestrator:
                 state.plan = planner.make_plan(self.manager, question, inputs,
                                                self.allow_network, use_planner_model)
             log.info("plan: %s", [s["action"] for s in state.plan["steps"]])
+            # Foresight: the plan tells the Model Manager which models come next.
+            self.manager.set_future(self.expected_models(state.plan))
             for step in state.plan["steps"]:
                 action = step["action"]
                 with self.manager.metrics.timer("stage", stage=action):
                     getattr(self, f"_do_{action}")(state, step)
         finally:
+            self.manager.clear_future()
             mon.sample()
             state.resources = mon.summary()
             state.fallbacks = dict(self.manager.fallbacks)
         return self._finish(state, report_name)
+
+    # --- plan -> model sequence ---------------------------------------------------
+    def _predict(self, task: str) -> str | None:
+        """The model the scheduler would pick for a task type (ignoring what is loaded)."""
+        try:
+            return self.manager.scheduler.select(task, set()).model
+        except (MemoryError, ValueError):
+            return None
+
+    def expected_models(self, plan: dict) -> list[str]:
+        """The order in which the plan's steps will use models (mirrors the _do_* methods)."""
+        emb, vit = self.agent.kb.embed_model, self.agent.kb.image_model
+        seq: list[str | None] = []
+        for step in plan["steps"]:
+            a = step["action"]
+            if a in ("ingest", "retrieve", "web_research"):
+                seq.append(emb)
+            elif a == "analyze_images":
+                seq += [vit, self._predict("vision")]
+                if len(step.get("images", [])) > 1:
+                    seq.append(vit)  # image similarity search
+            elif a == "code":
+                seq.append(self._predict("code"))
+            elif a == "synthesize":
+                seq.append(self._predict("synthesize"))
+            elif a == "verify":
+                critic = self._predict("verify")
+                seq += [critic, emb, critic]  # claims -> evidence retrieval -> judging
+        return [m for m in seq if m]
 
     # --- steps -----------------------------------------------------------------
     def _do_ingest(self, state, step):

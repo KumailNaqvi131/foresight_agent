@@ -2,6 +2,7 @@
 
     foresight research "Compare these papers" -a ./papers -a graph.png
     foresight shell          # interactive: research / attach / generate_report
+    foresight experiment -a ./papers --policies eager,lru,plan --resident 1,2
     foresight hw | models | tools | index | search | bench | mcp-serve
 """
 from __future__ import annotations
@@ -11,6 +12,7 @@ import json
 import logging
 import shlex
 import sys
+import time
 from pathlib import Path
 
 from . import bench
@@ -144,12 +146,24 @@ def cmd_bench(args):
     seq = (args.sequence or "planner,embedder,researcher,embedder,critic,researcher,critic").split(",")
     sw = []
     for mr in (1, 2, 3):
-        for pol in ("lru", "eager"):
+        for pol in ("eager", "lru", "plan"):
             sw.append(bench.bench_switching(cfg, seq, args.backend, mr, pol))
     results["switching"] = sw
     print(f"\n== model switching: {' -> '.join(seq)} ==\n{bench.table(sw)}")
     out = bench.save(results, Path(args.out))
     print(f"\nsaved {out}")
+
+
+def cmd_experiment(args):
+    from . import experiments
+    base = _cfg(args)
+    tasks = experiments.load_tasks(args.questions, args.question, args.attach)
+    out = Path(args.out or f".agent_data/experiments/{time.strftime('%Y%m%d-%H%M%S')}")
+    experiments.run(base, tasks, args.policies.split(","),
+                    [int(x) for x in args.resident.split(",")], args.budget, args.repeats, out,
+                    args.backend, not args.no_planner_model)
+    print("\n" + (out / "summary.md").read_text())
+    print(f"results: {out / 'results.csv'}")
 
 
 def cmd_mcp_serve(args):
@@ -244,7 +258,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--backend", help="force one backend for all models (e.g. stub, llamacpp)")
     common.add_argument("--budget", type=float, help="model memory budget in GB (emulate e.g. 8)")
     common.add_argument("--max-resident", type=int, help="max models resident at once")
-    common.add_argument("--policy", choices=["lru", "eager"], help="eviction policy")
+    common.add_argument("--policy", choices=["lru", "eager", "plan"],
+                        help="eviction policy (plan = plan-aware Foresight scheduling)")
     common.add_argument("--no-gpu", action="store_true", help="disable GPU offloading")
     common.add_argument("--offline", action="store_true", help="disable network tools")
     common.add_argument("-v", "--verbose", action="store_true")
@@ -283,6 +298,19 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--sequence", help="model sequence for the switching benchmark")
     b.add_argument("--out", default=".agent_data/bench/results.json")
     b.set_defaults(fn=cmd_bench)
+
+    e = sub.add_parser("experiment", parents=[common],
+                       help="compare scheduling policies on research tasks")
+    e.add_argument("question", nargs="?", help="research question (default: sample question)")
+    e.add_argument("-a", "--attach", action="append", default=[], help="file or folder")
+    e.add_argument("--questions", help="JSONL file of tasks: {id, question, attachments}")
+    e.add_argument("--policies", default="eager,lru,plan")
+    e.add_argument("--resident", default="1,2", help="max resident models to test, e.g. 1,2,3")
+    e.add_argument("--repeats", type=int, default=1)
+    e.add_argument("--no-planner-model", action="store_true",
+                   help="rule-based plans (same plan for every run)")
+    e.add_argument("--out", help="output folder (default: .agent_data/experiments/<time>)")
+    e.set_defaults(fn=cmd_experiment)
 
     m = sub.add_parser("mcp-serve", parents=[common], help="expose the tools as an MCP server")
     m.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])

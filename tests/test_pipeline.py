@@ -112,3 +112,30 @@ def test_mcp_server_roundtrip(sample_project, tmp_path):
         assert "memory_gb" in json.dumps(r.content)
     finally:
         srv.close()
+
+
+def test_plan_policy_end_to_end(make_cfg, sample_project):
+    q = "Compare the methods used in these three research papers and identify their major limitations."
+    loads = {}
+    for policy in ("lru", "plan"):
+        a = ResearchAgent(make_cfg(max_resident_models=2, eviction_policy=policy,
+                                   result_cache=False), force_backend="stub")
+        try:
+            st = a.research(q, [sample_project], use_planner_model=False)
+            loads[policy] = st.metrics.summary()["model_loads"]
+            if policy == "plan":
+                seq = a.metrics.of("plan_models")[0]["sequence"]
+                assert seq[0] == "embedder" and seq[-1] == "critic"
+        finally:
+            a.close()
+    assert loads["plan"] <= loads["lru"]
+
+
+def test_experiment_runner(make_cfg, sample_project, tmp_path):
+    from foresight import experiments
+    tasks = experiments.load_tasks(None, None, [str(sample_project)])
+    rows = experiments.run(make_cfg(), tasks, ["lru", "plan"], [1], 8.0, 1, tmp_path / "exp",
+                           backend="stub", planner_model=False)
+    assert [r["error"] for r in rows] == ["", ""]
+    summary = (tmp_path / "exp" / "summary.md").read_text()
+    assert "| 1 | plan |" in summary and (tmp_path / "exp" / "results.csv").exists()

@@ -116,3 +116,51 @@ def test_fallback_to_stub_when_runtime_missing(make_cfg):
     m.cfg.raw["runtime"]["llamacpp"]["server_binary"] = "definitely-not-installed"
     assert m.backend_for(m.specs["planner"]) == "stub"
     assert "planner" in m.fallbacks
+
+
+# --- plan-aware (Foresight) scheduling ------------------------------------------------
+def _run(m, seq):
+    for name in seq:
+        with m.use(name):
+            pass
+    return m.metrics.summary()["model_loads"]
+
+
+def test_plan_policy_beats_lru_on_known_sequence(make_cfg):
+    seq = ["planner", "researcher", "critic", "planner"]
+    lru = _run(mgr(make_cfg(max_resident_models=2, eviction_policy="lru")), seq)
+    m = mgr(make_cfg(max_resident_models=2, eviction_policy="plan"))
+    m.set_future(seq)
+    plan = _run(m, seq)
+    # LRU evicts planner for critic and must reload it; Belady evicts researcher instead.
+    assert (lru, plan) == (4, 3)
+    assert any(e["reason"] == "not_needed" and e["model"] == "researcher"
+               for e in m.metrics.of("model_evict"))
+
+
+def test_plan_policy_drops_models_not_in_plan(make_cfg):
+    m = mgr(make_cfg(max_resident_models=3, eviction_policy="plan"))
+    with m.use("planner"):
+        pass
+    m.set_future(["embedder", "researcher"])
+    assert "planner" not in m.loaded  # never needed again -> freed right away
+    with m.use("embedder"):
+        pass
+    for _ in range(3):  # repeated calls to the same model are one plan step
+        with m.use("embedder"):
+            pass
+    assert m.metrics.summary()["model_loads"] == 2
+
+
+def test_plan_policy_falls_back_to_lru_off_plan(make_cfg):
+    m = mgr(make_cfg(max_resident_models=1, eviction_policy="plan"))
+    m.set_future(["researcher"])
+    for name in ["coder", "researcher", "critic"]:  # coder and critic were not predicted
+        with m.use(name):
+            pass
+    assert list(m.loaded) == ["critic"]
+
+
+def test_unknown_policy_rejected(make_cfg):
+    with pytest.raises(ValueError):
+        mgr(make_cfg(eviction_policy="random"))

@@ -72,6 +72,8 @@ def bench_switching(cfg, sequence: list[str], backend: str | None = None,
     metrics = Metrics()
     mgr = ModelManager(cfg2, metrics, force_backend=backend)
     t = time.perf_counter()
+    if mgr.policy == "plan":
+        mgr.set_future(sequence)  # the whole sequence is known in advance
     for name in sequence:
         with mgr.use(name):
             pass
